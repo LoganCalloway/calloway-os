@@ -109,6 +109,7 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(
 <div class='chartwrap'><canvas id='chartHum'></canvas></div>
 
 <div class='foot'>CALLOWAY OS &middot; live &middot; cards update every 2s &middot; graphs every 60s</div>
+<div class='foot' id='devicefoot'>Uptime: -- &middot; Last Reset: --</div>
 <script>
 function cls(el,c){el.className='val '+c;}
 
@@ -130,6 +131,7 @@ function tick(){
     document.getElementById('hum').innerHTML    = d.hum.toFixed(0)+"<span class='unit'>%</span>";
     document.getElementById('lux').innerHTML    = d.lux.toFixed(0)+"<span class='unit'>lux</span>";
     document.getElementById('city').textContent = d.city;
+    document.getElementById('devicefoot').textContent = "Uptime: "+d.uptime+" · Last Reset: "+d.resetReason;
 
     // Overall status banner — worst of CO2/PM2.5 bands, same thresholds as
     // the live cards and charts above. VOC has no widely-agreed thresholds

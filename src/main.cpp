@@ -171,7 +171,7 @@ String lastResetReason  = "Unknown";        // read once at boot — cause of th
 #define MENU_Y          40
 #define MENU_W         440
 #define MENU_H         240
-#define MENU_ITEM_COUNT  10  // Night Mode, Temp Unit, Military Time, Brightness, Auto Dim, IP Address, Last Reset, Version, Reset WiFi, Close
+#define MENU_ITEM_COUNT  12  // Night Mode, Temp Unit, Military Time, Brightness, Auto Dim, IP Address, Web Address, Last Reset, Uptime, Version, Reset WiFi, Close
 #define MENU_VISIBLE      5  // rows shown at once; scroll arrows page through the rest
 #define MENU_ITEM_H     35
 #define MENU_FIRST_Y   105  // Y baseline of first menu item
@@ -498,6 +498,21 @@ void handleData();
 void handleHistory();
 void startWebServer();
 void sampleHistory();
+
+// How long since this boot, formatted compactly — recomputed live each time
+// the menu draws rather than cached, since it changes constantly.
+String formatUptime() {
+  unsigned long upSeconds = millis() / 1000;
+  unsigned long days  = upSeconds / 86400;
+  unsigned long hours = (upSeconds % 86400) / 3600;
+  unsigned long mins  = (upSeconds % 3600) / 60;
+
+  char buf[16];
+  if (days  > 0) snprintf(buf, sizeof(buf), "%lud %luh", days, hours);
+  else if (hours > 0) snprintf(buf, sizeof(buf), "%luh %lum", hours, mins);
+  else snprintf(buf, sizeof(buf), "%lum", mins);
+  return String(buf);
+}
 
 // Human-readable cause of the previous restart — read once at boot, since the
 // reason lives in a register that gets overwritten by the next reset.
@@ -883,18 +898,24 @@ void selectMenuItem(int itemIdx) {
     case 5: // IP Address — informational only, nothing to select
       break;
 
-    case 6: // Last Reset — informational only, nothing to select
+    case 6: // Web Address — informational only, nothing to select
       break;
 
-    case 7: // Version — informational only, nothing to select
+    case 7: // Last Reset — informational only, nothing to select
       break;
 
-    case 8: // Reset WiFi
+    case 8: // Uptime — informational only, nothing to select
+      break;
+
+    case 9: // Version — informational only, nothing to select
+      break;
+
+    case 10: // Reset WiFi
       awaitingResetConfirm = true;
       drawResetConfirm();
       break;
 
-    case 9: // Close
+    case 11: // Close
       closeMenu();
       break;
   }
@@ -915,7 +936,7 @@ void drawMenu() {
   ColorPalette col = getColorPalette();
   const char* items[] = {
     "Night Mode", "Temp Unit", "Military Time",
-    "Brightness", "Auto Dim", "IP Address", "Last Reset", "Version", "Reset WiFi", "Close"
+    "Brightness", "Auto Dim", "IP Address", "Web Address", "Last Reset", "Uptime", "Version", "Reset WiFi", "Close"
   };
 
   tft->fillRoundRect(MENU_X, MENU_Y, MENU_W, MENU_H, 8, col.menuPanelBg);
@@ -956,10 +977,18 @@ void drawMenu() {
       tft->print(WiFi.localIP().toString());
     }
     if (itemIdx == 6) {
+      tft->setCursor(210, itemY); // clears the "Web Address" label with room to spare
+      tft->print("omnicore.local");
+    }
+    if (itemIdx == 7) {
       tft->setCursor(220, itemY);
       tft->print(lastResetReason);
     }
-    if (itemIdx == 7) {
+    if (itemIdx == 8) {
+      tft->setCursor(280, itemY);
+      tft->print(formatUptime());
+    }
+    if (itemIdx == 9) {
       tft->setCursor(180, itemY); // longer than the other values — starts earlier
       tft->print(OS_VERSION);
     }
@@ -1459,13 +1488,15 @@ void handleRoot() {
 // Raw JSON — this is the reusable part. Any future app, script, or cloud
 // integration can just read this endpoint.
 void handleData() {
-  char json[288];
+  char json[384];
   snprintf(json, sizeof(json),
     "{\"co2\":%u,\"pm1\":%.1f,\"pm25\":%.1f,\"pm4\":%.1f,\"pm10\":%.1f,"
-    "\"voc\":%.0f,\"temp\":%.1f,\"hum\":%.1f,\"lux\":%.1f,\"city\":\"%s\"}",
+    "\"voc\":%.0f,\"temp\":%.1f,\"hum\":%.1f,\"lux\":%.1f,\"city\":\"%s\","
+    "\"uptime\":\"%s\",\"resetReason\":\"%s\"}",
     sensors.co2, sensors.pm1, sensors.pm25, sensors.pm4, sensors.pm10, sensors.voc,
     sensors.localTemp, sensors.humidity, sensors.lux,
-    currentCity.substring(0, currentCity.indexOf(',')).c_str());
+    currentCity.substring(0, currentCity.indexOf(',')).c_str(),
+    formatUptime().c_str(), lastResetReason.c_str());
   server.send(200, "application/json", json);
 }
 
