@@ -10,7 +10,7 @@
 //  Product      : Omni-Core Telemetry Station
 //  Platform     : XIAO ESP32-C6
 //  Display      : ST7796 3.5" IPS TFT (480x320) with FT6236 capacitive touch
-//  Version      : v2.0
+//  Version      : v2.1
 //  Author       : Logan Calloway
 //  License      : Copyright (c) 2025 Logan Calloway. All Rights Reserved.
 //                 Unauthorized copying, distribution, or modification of
@@ -93,12 +93,34 @@
 // =============================================================================
 // CONFIGURATION
 // =============================================================================
-#define OS_VERSION       "CALLOWAY_OS v2.0"
+#define OS_VERSION       "CALLOWAY_OS v2.1"
 #define WIFI_SETUP_AP_NAME "OmniCore-Setup"
 const char* weatherKey  = WEATHER_API_KEY;
 String currentCity      = "Asheville,US";   // updated by syncLocationAndTime()
 long   currentUtcOffset = -14400;           // updated by syncLocationAndTime()
 String lastResetReason  = "Unknown";        // read once at boot — cause of the previous restart
+String lastResetStage   = "";               // what the code was doing when the previous run died
+String lastRunSummary   = "";               // one-line recap of the previous run, shown in the web footer
+
+// Crash breadcrumbs. RTC memory keeps its contents through a watchdog or crash
+// reset (only a full power cycle wipes it), so these tell us after the fact
+// where the code was and how healthy the heap was. The magic number tells us
+// whether the contents are real or just random startup garbage.
+#define RTC_MAGIC 0xC0FFEE11
+RTC_NOINIT_ATTR uint32_t rtcMagic;
+RTC_NOINIT_ATTR char     rtcStage[16];     // name of the step currently running
+RTC_NOINIT_ATTR uint32_t rtcUptimeSec;     // uptime at the last once-a-minute status
+RTC_NOINIT_ATTR uint32_t rtcFreeHeap;      // free heap at the last status
+RTC_NOINIT_ATTR uint32_t rtcMinHeap;       // lowest free heap seen up to the last status
+RTC_NOINIT_ATTR uint32_t rtcWebRequests;   // web requests served since boot
+RTC_NOINIT_ATTR uint32_t rtcHistoryHits;   // how many of those were the big /history download
+RTC_NOINIT_ATTR uint32_t rtcLastClientIp;  // address of the most recent browser to ask for anything
+
+// Records which step is running. If the watchdog fires, this is where it hung.
+void setStage(const char* name) {
+  strncpy(rtcStage, name, sizeof(rtcStage) - 1);
+  rtcStage[sizeof(rtcStage) - 1] = '\0';
+}
 
 // =============================================================================
 // PIN MAPPING
@@ -212,8 +234,10 @@ String lastResetReason  = "Unknown";        // read once at boot — cause of th
 // =============================================================================
 // BRIGHTNESS
 // =============================================================================
-// Four steps: 25%, 50%, 75%, 100% — direct PWM, higher = brighter
-const int BRIGHTNESS_STEPS[] = { 64, 127, 191, 255 };
+// Four steps: 25%, 50%, 75%, 100% — direct PWM, higher = brighter.
+// Floor matches AUTO_DIM_MIN below, so manual mode can get exactly as dim as
+// Auto Dim ever does. The old floor (64) never went nearly this low.
+const int BRIGHTNESS_STEPS[] = { 10, 92, 173, 255 };
 const int BRIGHTNESS_COUNT   = 4;
 const int AUTO_DIM_MIN       = 10;   // minimum PWM in darkness
 const int AUTO_DIM_MAX       = 255;  // maximum PWM in bright light
@@ -228,6 +252,7 @@ const long weatherInterval  = 900000;   // 15min — weather fetch
 const long ntpInterval      = 3600000;  // 1hr   — NTP resync
 const long historyInterval  =  60000;   // 60s   — history sample for web graphs
 const long scd40StaleTimeout = 120000;  // 2min  — recover SCD40 if it stops reporting data
+const long sensorFaultTimeout = 180000; // 3min  — restart if neither sensor reports anything
 
 unsigned long lastClockTime    = 0;
 unsigned long lastWifiIconTime = 0;
@@ -517,6 +542,14 @@ String formatUptime() {
 // Human-readable cause of the previous restart — read once at boot, since the
 // reason lives in a register that gets overwritten by the next reset.
 String describeResetReason() {
+  // Our own sensor-fault restart leaves a flag behind — read it and clear it
+  // so it only ever labels the one restart it caused.
+  prefs.begin("diag", false);
+  bool sensorFault = prefs.getBool("sensorFault", false);
+  if (sensorFault) prefs.putBool("sensorFault", false);
+  prefs.end();
+  if (sensorFault) return "Sensor Fault";
+
   switch (esp_reset_reason()) {
     case ESP_RST_POWERON:   return "Power On";
     case ESP_RST_EXT:       return "External";        // reset button / reset pin pulled low
@@ -531,6 +564,37 @@ String describeResetReason() {
   }
 }
 
+// Reads the breadcrumbs left by the previous run, then clears them for this one.
+// After a power-on the RTC contents are garbage, so they are ignored.
+void readBreadcrumbs() {
+  bool valid = (rtcMagic == RTC_MAGIC) && (esp_reset_reason() != ESP_RST_POWERON);
+  if (valid) {
+    rtcStage[sizeof(rtcStage) - 1] = '\0'; // make sure the string is terminated
+    lastResetStage = rtcStage;
+    Serial.printf("[BOOT] Previous run: up %us, free heap %u, lowest heap %u, last step: %s\n",
+                  rtcUptimeSec, rtcFreeHeap, rtcMinHeap, rtcStage);
+    Serial.printf("[BOOT] Previous run web traffic: %u requests (%u /history), last browser %s\n",
+                  rtcWebRequests, rtcHistoryHits, IPAddress(rtcLastClientIp).toString().c_str());
+
+    // Same facts as a single line for the web footer, so the Serial Monitor
+    // isn't needed to see them.
+    char summary[112];
+    snprintf(summary, sizeof(summary),
+             "Previous run: %us up, %u web requests (%u history), lowest heap %u, last browser %s",
+             rtcUptimeSec, rtcWebRequests, rtcHistoryHits, rtcMinHeap,
+             IPAddress(rtcLastClientIp).toString().c_str());
+    lastRunSummary = summary;
+  }
+  rtcMagic        = RTC_MAGIC;
+  rtcStage[0]     = '\0';
+  rtcUptimeSec    = 0;
+  rtcFreeHeap     = 0;
+  rtcMinHeap      = 0;
+  rtcWebRequests  = 0;
+  rtcHistoryHits  = 0;
+  rtcLastClientIp = 0;
+}
+
 // =============================================================================
 // SETUP
 // =============================================================================
@@ -538,6 +602,8 @@ void setup() {
   Serial.begin(115200);
   lastResetReason = describeResetReason();
   Serial.printf("[BOOT] Last reset reason: %s\n", lastResetReason.c_str());
+  readBreadcrumbs();
+  setStage("setup");
 
   // Backlight PWM — direct drive to display LED pin, higher = brighter
   ledcAttach(TFT_PWM, 5000, 8);
@@ -553,7 +619,7 @@ void setup() {
 
   // I2C bus — shared by TSL2591, SCD40, SEN54, and FT6236
   Wire.begin(TFT_SDA, TFT_SCL);
-  Wire.setClock(400000); // 400kHz fast mode — reduces I2C transaction time
+  Wire.setClock(100000); // 100kHz standard mode — the SEN54's rated maximum (datasheet section 6); every other device on this shared bus supports it too
 
   // FT6236 hardware reset before init
   pinMode(CTP_RST, OUTPUT);
@@ -569,7 +635,11 @@ void setup() {
 
   // TSL2591 light sensor
   tsl.begin();
-  tsl.setGain(TSL2591_GAIN_LOW);
+  // Medium gain (25x) because the sensor sits on the back of the case and only
+  // sees light bouncing around the room, so readings are very small. Keep the
+  // integration at 100 ms: the library blocks for the full integration time on
+  // every read, so a longer setting would stall the main loop.
+  tsl.setGain(TSL2591_GAIN_MED);
   tsl.setTiming(TSL2591_INTEGRATIONTIME_100MS);
   Serial.println("[TSL2591] Started");
 
@@ -577,7 +647,7 @@ void setup() {
   Wire.end();
   delay(50);
   Wire.begin(TFT_SDA, TFT_SCL);
-  Wire.setClock(400000);
+  Wire.setClock(100000);
 
   // Re-init FT6236 after bus reset — this is the init that actually sticks,
   // since the TSL2591 above leaves the I2C bus in a state that breaks the
@@ -596,6 +666,13 @@ void setup() {
   scd4x.begin(Wire, SCD40_I2C_ADDR_62);
   scd4x.stopPeriodicMeasurement();
   delay(200);
+  // Temperature offset: the enclosure runs warmer than the room (display,
+  // ESP32, SEN54 all add heat). Calibrated against a reference thermometer
+  // with the case closed at full brightness: two readings gave 9.6 and 9.9 °C,
+  // averaged to 9.8 °C (Sensirion default is 4 °C). Must be set while the
+  // sensor is idle. Kept in RAM only and reapplied every boot, so the
+  // sensor's limited EEPROM write cycles are never used.
+  scd4x.setTemperatureOffset(9.8);
   uint16_t scd40Error = scd4x.startPeriodicMeasurement();
   if (scd40Error) Serial.println("[SCD40] Init failed");
   else            Serial.println("[SCD40] Started");
@@ -644,22 +721,30 @@ void loop() {
   esp_task_wdt_reset();
   unsigned long currentMillis = millis();
 
+  // Each setStage() below records the step about to run (see rtcStage).
+  setStage("touch");
   checkTouch(); // every loop — touch must feel instant
+  setStage("web");
   server.handleClient();
 
   if (currentMillis - lastClockTime >= clockInterval) {
+    setStage("wifi-check");
     checkWiFiHealth();
+    setStage("clock");
     if (!menuOpen) updateTimeDisplay();
+    setStage("dst-check");
     checkDaylightSavings();
     lastClockTime = currentMillis;
   }
 
   if (currentMillis - lastWifiIconTime >= wifiIconInterval) {
+    setStage("wifi-icon");
     if (!menuOpen) drawWiFiIcon();
     lastWifiIconTime = currentMillis;
   }
 
   if (currentMillis - lastSensorTime >= sensorInterval) {
+    setStage("sensors");
     updateLocalSensors();
     applyBrightness();
     if (!menuOpen) updateSensorDisplay();
@@ -667,14 +752,32 @@ void loop() {
   }
 
   if (currentMillis - lastHistoryTime >= historyInterval || lastHistoryTime == 0) {
+    setStage("history");
     sampleHistory();
     lastHistoryTime = currentMillis;
+  }
+
+  // Once a minute: one status line, and refresh the numbers saved for the
+  // next boot. This is the only periodic Serial output, so it cannot flood.
+  static unsigned long lastStatusTime = 0;
+  if (currentMillis - lastStatusTime >= 60000) {
+    setStage("status");
+    rtcUptimeSec = currentMillis / 1000;
+    rtcFreeHeap  = ESP.getFreeHeap();
+    rtcMinHeap   = ESP.getMinFreeHeap();
+    Serial.printf("[STATUS] up %s  heap %u (lowest %u)  WiFi %d dBm  web %u req (%u /history)\n",
+                  formatUptime().c_str(), rtcFreeHeap, rtcMinHeap, WiFi.RSSI(),
+                  rtcWebRequests, rtcHistoryHits);
+    lastStatusTime = currentMillis;
   }
 
   if (WiFi.status() == WL_CONNECTED) {
 
     if (currentMillis - lastWeatherTime >= weatherInterval || lastWeatherTime == 0) {
+      setStage("weather");
+      Serial.println("[Weather] Starting fetch..."); // TEMP — pinpoints a mid-call hang
       if (fetchWeather()) {
+        Serial.println("[Weather] Fetch done");
         if (!menuOpen) updateWeatherDisplay();
       } else {
         Serial.println("[Weather] Fetch failed — retry in 15min");
@@ -683,7 +786,9 @@ void loop() {
     }
 
     if (currentMillis - lastNtpTime >= ntpInterval) {
-      if (syncLocationAndTime()) lastWeatherTime = 0;
+      setStage("ntp");
+      Serial.println("[NTP] Starting sync..."); // TEMP — pinpoints a mid-call hang
+      if (syncLocationAndTime()) { lastWeatherTime = 0; Serial.println("[NTP] Sync done"); }
       else Serial.println("[NTP] Sync failed — retry in 1hr");
       lastNtpTime = currentMillis;
     }
@@ -822,7 +927,7 @@ void handleSliderTouch(int x, int y) {
   if (y < SLIDER_Y - 30 || y > SLIDER_Y + 50) return;
 
   int clampedX = constrain(x, SLIDER_X, SLIDER_X + SLIDER_W);
-  int rawPwm   = map(clampedX, SLIDER_X, SLIDER_X + SLIDER_W, 64, 255);
+  int rawPwm   = map(clampedX, SLIDER_X, SLIDER_X + SLIDER_W, BRIGHTNESS_STEPS[0], 255);
 
   // find nearest brightness step
   int nearest = 0, minDiff = 999;
@@ -968,7 +1073,7 @@ void drawMenu() {
     if (itemIdx == 1) tft->print(settings.isCelsius      ? "C"   : "F");
     if (itemIdx == 2) tft->print(settings.isMilitaryTime ? "ON"  : "OFF");
     if (itemIdx == 3) {
-      int pct = map(BRIGHTNESS_STEPS[settings.brightness], 64, 255, 25, 100);
+      int pct = map(BRIGHTNESS_STEPS[settings.brightness], BRIGHTNESS_STEPS[0], 255, 25, 100);
       tft->printf("%d%%", pct);
     }
     if (itemIdx == 4) tft->print(settings.isAutoDim ? "ON" : "OFF");
@@ -1029,7 +1134,7 @@ void drawBrightnessSlider() {
   tft->print("BRIGHTNESS");
   tft->drawFastHLine(30, 90, 410, col.menuAccent);
 
-  int pct = map(BRIGHTNESS_STEPS[settings.brightness], 64, 255, 25, 100);
+  int pct = map(BRIGHTNESS_STEPS[settings.brightness], BRIGHTNESS_STEPS[0], 255, 25, 100);
   tft->setFont(&FreeSansBold18pt7b);
   tft->setTextColor(col.menuText);
   tft->setCursor(200, 140);
@@ -1321,7 +1426,10 @@ void checkWiFiHealth() {
   static unsigned long lastSuccessfulSync = millis();
 
   if (WiFi.status() != WL_CONNECTED) {
-    if (disconnectTime == 0) disconnectTime = millis();
+    if (disconnectTime == 0) {
+      disconnectTime = millis();
+      Serial.println("[WIFI] Disconnected — TEMP diagnostic"); // TEMP
+    }
 
     if (millis() - lastRetry > 60000) {
       lastRetry = millis();
@@ -1336,8 +1444,12 @@ void checkWiFiHealth() {
 
   } else {
     if (disconnectTime != 0) {
+      Serial.printf("[WIFI] Reconnected after %lus — TEMP diagnostic\n",
+                     (millis() - disconnectTime) / 1000); // TEMP
       if (millis() - lastSuccessfulSync > 60000) {
+        Serial.println("[NTP] Starting sync (reconnect-triggered)..."); // TEMP
         syncLocationAndTime();
+        Serial.println("[NTP] Sync done (reconnect-triggered)"); // TEMP
         lastSuccessfulSync = millis();
       }
       disconnectTime = 0;
@@ -1352,7 +1464,9 @@ void checkDaylightSavings() {
 
   if (ti.tm_hour == 2 && ti.tm_min == 1) {
     if (!syncedThisMinute && WiFi.status() == WL_CONNECTED) {
+      Serial.println("[NTP] Starting sync (DST-triggered)..."); // TEMP
       if (syncLocationAndTime()) lastWeatherTime = 0;
+      Serial.println("[NTP] Sync done (DST-triggered)"); // TEMP
       syncedThisMinute = true;
     }
   } else {
@@ -1481,22 +1595,33 @@ void launchSetupPortal() {
 
 #include "webpage.h" // PAGE_HTML — the dashboard's HTML/CSS/JS, kept out of this file for readability
 
+// Counts a web request and remembers who made it (see rtcWebRequests).
+void noteWebRequest() {
+  rtcWebRequests++;
+  rtcLastClientIp = (uint32_t)server.client().remoteIP();
+}
+
 void handleRoot() {
+  setStage("web-page");
+  noteWebRequest();
   server.send_P(200, "text/html", PAGE_HTML);
 }
 
 // Raw JSON — this is the reusable part. Any future app, script, or cloud
 // integration can just read this endpoint.
 void handleData() {
-  char json[384];
+  setStage("web-data");
+  noteWebRequest();
+  char json[576];
   snprintf(json, sizeof(json),
     "{\"co2\":%u,\"pm1\":%.1f,\"pm25\":%.1f,\"pm4\":%.1f,\"pm10\":%.1f,"
     "\"voc\":%.0f,\"temp\":%.1f,\"hum\":%.1f,\"lux\":%.1f,\"city\":\"%s\","
-    "\"uptime\":\"%s\",\"resetReason\":\"%s\"}",
+    "\"uptime\":\"%s\",\"resetReason\":\"%s\",\"resetStage\":\"%s\",\"lastRun\":\"%s\"}",
     sensors.co2, sensors.pm1, sensors.pm25, sensors.pm4, sensors.pm10, sensors.voc,
     sensors.localTemp, sensors.humidity, sensors.lux,
     currentCity.substring(0, currentCity.indexOf(',')).c_str(),
-    formatUptime().c_str(), lastResetReason.c_str());
+    formatUptime().c_str(), lastResetReason.c_str(), lastResetStage.c_str(),
+    lastRunSummary.c_str());
   server.send(200, "application/json", json);
 }
 
@@ -1505,21 +1630,35 @@ void handleData() {
 // oldest valid point (when full) is exactly at historyHead. Sent in
 // chronological order so the browser can plot it directly, left to right.
 void handleHistory() {
-  // Rough size check: up to 1440 points * ~90 bytes/point of JSON <= ~130KB.
-  // WebServer streams the response, so we build directly into the response
-  // rather than one giant String to avoid a huge single heap allocation.
+  setStage("web-history");
+  noteWebRequest();
+  rtcHistoryHits++;
+  // Up to 1440 points * ~130 bytes/point of JSON ~= 180KB. WebServer streams
+  // the response so we never hold it all in RAM at once.
+  //
+  // This runs inside loop(), so while it is sending, the clock, touch and
+  // sensors are all frozen. Two things keep that short and bounded:
+  //  - Points are packed into ~1KB chunks (about 180 writes, not 1440 tiny
+  //    ones), so far less time is spent inside the network stack.
+  //  - A hard 10s cap, plus a check that the browser is still connected.
+  //    A stalled or vanished browser tab used to hold this loop long enough
+  //    to trip the 30s watchdog. Now the transfer just gets cut off and the
+  //    page keeps showing its last good charts until the next refresh.
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "application/json", "");
-  server.sendContent("[");
 
+  const unsigned long startMs = millis();
   int startIdx = (historyCount < HISTORY_SIZE) ? 0 : historyHead;
-  char pointBuf[160];
+  char chunk[1200];
+  size_t len = 0;
+  chunk[len++] = '[';
 
   for (int i = 0; i < historyCount; i++) {
     int idx = (startIdx + i) % HISTORY_SIZE;
     HistoryPoint &p = historyBuf[idx];
 
-    snprintf(pointBuf, sizeof(pointBuf),
+    // one point is at most ~150 bytes and we flush past 1000, so this always fits
+    len += snprintf(chunk + len, sizeof(chunk) - len,
       "%s{\"t\":%lu,\"co2\":%u,\"temp\":%.1f,\"hum\":%.1f,"
       "\"pm1\":%.1f,\"pm25\":%.1f,\"pm4\":%.1f,\"pm10\":%.1f,"
       "\"voc\":%.0f,\"lux\":%.1f}",
@@ -1527,10 +1666,18 @@ void handleHistory() {
       (unsigned long)p.t, p.co2, p.temp, p.humidity,
       p.pm1, p.pm25, p.pm4, p.pm10, p.voc, p.lux);
 
-    server.sendContent(pointBuf);
+    if (len > 1000) {
+      server.sendContent(chunk, len);
+      len = 0;
+      if (millis() - startMs > 10000 || !server.client().connected()) {
+        Serial.println("[WEB] /history cut off — browser too slow or gone");
+        return;
+      }
+    }
   }
 
-  server.sendContent("]");
+  chunk[len++] = ']';
+  server.sendContent(chunk, len);
 }
 
 void startWebServer() {
@@ -1780,13 +1927,20 @@ void updateLocalSensors() {
   uint16_t full = lum & 0xFFFF;
   if (full == 0 && ir == 0) {
     sensors.lux = 0;
+  } else if (full == 0xFFFF || ir == 0xFFFF) {
+    // Sensor is saturated (very bright, e.g. direct sun). The library would
+    // report this as 0, which Auto Dim would read as "dark", so call it bright.
+    sensors.lux = LUX_MAX;
   } else {
     float lux = tsl.calculateLux(full, ir);
     sensors.lux = (isnan(lux) || lux < 0 || lux > 88000) ? 0 : lux;
   }
 
-  // SCD40 — only reads when sensor signals new data is ready
-  static unsigned long lastScd40ReadMillis = 0; // last time a valid reading came in
+  // SCD40 — only reads when sensor signals new data is ready.
+  // Both timers start at millis() on the first call, not 0, so a long WiFi
+  // connect during boot can't make them look instantly stale.
+  static unsigned long lastScd40ReadMillis  = millis(); // last valid SCD40 reading
+  static unsigned long lastAnySensorValid   = millis(); // last valid reading from either sensor
   uint16_t co2;
   float    temp, hum;
   bool     dataReady = false;
@@ -1799,6 +1953,7 @@ void updateLocalSensors() {
       sensors.humidity   = hum;
       sensors.scd40Valid = true;
       lastScd40ReadMillis = millis();
+      lastAnySensorValid  = millis();
     }
   }
 
@@ -1831,13 +1986,30 @@ void updateLocalSensors() {
       sensors.pm10       = senPm10;
       sensors.voc        = senVoc;
       sensors.sen54Valid = true;
+      lastAnySensorValid = millis();
     }
   }
 
-  Serial.printf("[LUX] %.1f  [CO2] %d ppm  [TEMP] %.1fF  [HUM] %.1f%%  "
-                "[PM1] %.1f  [PM2.5] %.1f  [PM4] %.1f  [PM10] %.1f  [VOC] %.0f\n",
-                sensors.lux, sensors.co2, sensors.localTemp, sensors.humidity,
-                sensors.pm1, sensors.pm25, sensors.pm4, sensors.pm10, sensors.voc);
+  // If neither sensor has produced valid data for a while, the shared I2C
+  // bus is wedged (a stuck bus fails every read, so the per-sensor SCD40
+  // recovery above can't get through either). Restart: setup() re-runs the
+  // whole tested startup sequence. The flag lets the Last Reset menu row say
+  // why, instead of a generic "Software".
+  if (millis() - lastAnySensorValid > sensorFaultTimeout) {
+    Serial.println("[SENSORS] No valid data from either sensor in 3min — restarting");
+    prefs.begin("diag", false);
+    prefs.putBool("sensorFault", true);
+    prefs.end();
+    ESP.restart();
+  }
+
+  // TEMPORARILY SILENCED — this once-per-second line was flooding Serial
+  // Monitor, burying the diagnostic lines (weather/NTP/location/SCD40) that
+  // actually matter while hunting the watchdog reset. Re-enable once found.
+  // Serial.printf("[LUX] %.1f  [CO2] %d ppm  [TEMP] %.1fF  [HUM] %.1f%%  "
+  //               "[PM1] %.1f  [PM2.5] %.1f  [PM4] %.1f  [PM10] %.1f  [VOC] %.0f\n",
+  //               sensors.lux, sensors.co2, sensors.localTemp, sensors.humidity,
+  //               sensors.pm1, sensors.pm25, sensors.pm4, sensors.pm10, sensors.voc);
 }
 
 // =============================================================================
