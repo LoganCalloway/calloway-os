@@ -99,28 +99,6 @@ const char* weatherKey  = WEATHER_API_KEY;
 String currentCity      = "Asheville,US";   // updated by syncLocationAndTime()
 long   currentUtcOffset = -14400;           // updated by syncLocationAndTime()
 String lastResetReason  = "Unknown";        // read once at boot — cause of the previous restart
-String lastResetStage   = "";               // what the code was doing when the previous run died
-String lastRunSummary   = "";               // one-line recap of the previous run, shown in the web footer
-
-// Crash breadcrumbs. RTC memory keeps its contents through a watchdog or crash
-// reset (only a full power cycle wipes it), so these tell us after the fact
-// where the code was and how healthy the heap was. The magic number tells us
-// whether the contents are real or just random startup garbage.
-#define RTC_MAGIC 0xC0FFEE11
-RTC_NOINIT_ATTR uint32_t rtcMagic;
-RTC_NOINIT_ATTR char     rtcStage[16];     // name of the step currently running
-RTC_NOINIT_ATTR uint32_t rtcUptimeSec;     // uptime at the last once-a-minute status
-RTC_NOINIT_ATTR uint32_t rtcFreeHeap;      // free heap at the last status
-RTC_NOINIT_ATTR uint32_t rtcMinHeap;       // lowest free heap seen up to the last status
-RTC_NOINIT_ATTR uint32_t rtcWebRequests;   // web requests served since boot
-RTC_NOINIT_ATTR uint32_t rtcHistoryHits;   // how many of those were the big /history download
-RTC_NOINIT_ATTR uint32_t rtcLastClientIp;  // address of the most recent browser to ask for anything
-
-// Records which step is running. If the watchdog fires, this is where it hung.
-void setStage(const char* name) {
-  strncpy(rtcStage, name, sizeof(rtcStage) - 1);
-  rtcStage[sizeof(rtcStage) - 1] = '\0';
-}
 
 // =============================================================================
 // PIN MAPPING
@@ -564,37 +542,6 @@ String describeResetReason() {
   }
 }
 
-// Reads the breadcrumbs left by the previous run, then clears them for this one.
-// After a power-on the RTC contents are garbage, so they are ignored.
-void readBreadcrumbs() {
-  bool valid = (rtcMagic == RTC_MAGIC) && (esp_reset_reason() != ESP_RST_POWERON);
-  if (valid) {
-    rtcStage[sizeof(rtcStage) - 1] = '\0'; // make sure the string is terminated
-    lastResetStage = rtcStage;
-    Serial.printf("[BOOT] Previous run: up %us, free heap %u, lowest heap %u, last step: %s\n",
-                  rtcUptimeSec, rtcFreeHeap, rtcMinHeap, rtcStage);
-    Serial.printf("[BOOT] Previous run web traffic: %u requests (%u /history), last browser %s\n",
-                  rtcWebRequests, rtcHistoryHits, IPAddress(rtcLastClientIp).toString().c_str());
-
-    // Same facts as a single line for the web footer, so the Serial Monitor
-    // isn't needed to see them.
-    char summary[112];
-    snprintf(summary, sizeof(summary),
-             "Previous run: %us up, %u web requests (%u history), lowest heap %u, last browser %s",
-             rtcUptimeSec, rtcWebRequests, rtcHistoryHits, rtcMinHeap,
-             IPAddress(rtcLastClientIp).toString().c_str());
-    lastRunSummary = summary;
-  }
-  rtcMagic        = RTC_MAGIC;
-  rtcStage[0]     = '\0';
-  rtcUptimeSec    = 0;
-  rtcFreeHeap     = 0;
-  rtcMinHeap      = 0;
-  rtcWebRequests  = 0;
-  rtcHistoryHits  = 0;
-  rtcLastClientIp = 0;
-}
-
 // =============================================================================
 // SETUP
 // =============================================================================
@@ -602,8 +549,6 @@ void setup() {
   Serial.begin(115200);
   lastResetReason = describeResetReason();
   Serial.printf("[BOOT] Last reset reason: %s\n", lastResetReason.c_str());
-  readBreadcrumbs();
-  setStage("setup");
 
   // Backlight PWM — direct drive to display LED pin, higher = brighter
   ledcAttach(TFT_PWM, 5000, 8);
@@ -720,31 +665,22 @@ void setup() {
 void loop() {
   esp_task_wdt_reset();
   unsigned long currentMillis = millis();
-
-  // Each setStage() below records the step about to run (see rtcStage).
-  setStage("touch");
   checkTouch(); // every loop — touch must feel instant
-  setStage("web");
   server.handleClient();
 
   if (currentMillis - lastClockTime >= clockInterval) {
-    setStage("wifi-check");
     checkWiFiHealth();
-    setStage("clock");
     if (!menuOpen) updateTimeDisplay();
-    setStage("dst-check");
     checkDaylightSavings();
     lastClockTime = currentMillis;
   }
 
   if (currentMillis - lastWifiIconTime >= wifiIconInterval) {
-    setStage("wifi-icon");
     if (!menuOpen) drawWiFiIcon();
     lastWifiIconTime = currentMillis;
   }
 
   if (currentMillis - lastSensorTime >= sensorInterval) {
-    setStage("sensors");
     updateLocalSensors();
     applyBrightness();
     if (!menuOpen) updateSensorDisplay();
@@ -752,32 +688,14 @@ void loop() {
   }
 
   if (currentMillis - lastHistoryTime >= historyInterval || lastHistoryTime == 0) {
-    setStage("history");
     sampleHistory();
     lastHistoryTime = currentMillis;
-  }
-
-  // Once a minute: one status line, and refresh the numbers saved for the
-  // next boot. This is the only periodic Serial output, so it cannot flood.
-  static unsigned long lastStatusTime = 0;
-  if (currentMillis - lastStatusTime >= 60000) {
-    setStage("status");
-    rtcUptimeSec = currentMillis / 1000;
-    rtcFreeHeap  = ESP.getFreeHeap();
-    rtcMinHeap   = ESP.getMinFreeHeap();
-    Serial.printf("[STATUS] up %s  heap %u (lowest %u)  WiFi %d dBm  web %u req (%u /history)\n",
-                  formatUptime().c_str(), rtcFreeHeap, rtcMinHeap, WiFi.RSSI(),
-                  rtcWebRequests, rtcHistoryHits);
-    lastStatusTime = currentMillis;
   }
 
   if (WiFi.status() == WL_CONNECTED) {
 
     if (currentMillis - lastWeatherTime >= weatherInterval || lastWeatherTime == 0) {
-      setStage("weather");
-      Serial.println("[Weather] Starting fetch..."); // TEMP — pinpoints a mid-call hang
       if (fetchWeather()) {
-        Serial.println("[Weather] Fetch done");
         if (!menuOpen) updateWeatherDisplay();
       } else {
         Serial.println("[Weather] Fetch failed — retry in 15min");
@@ -786,9 +704,7 @@ void loop() {
     }
 
     if (currentMillis - lastNtpTime >= ntpInterval) {
-      setStage("ntp");
-      Serial.println("[NTP] Starting sync..."); // TEMP — pinpoints a mid-call hang
-      if (syncLocationAndTime()) { lastWeatherTime = 0; Serial.println("[NTP] Sync done"); }
+      if (syncLocationAndTime()) lastWeatherTime = 0;
       else Serial.println("[NTP] Sync failed — retry in 1hr");
       lastNtpTime = currentMillis;
     }
@@ -1428,7 +1344,6 @@ void checkWiFiHealth() {
   if (WiFi.status() != WL_CONNECTED) {
     if (disconnectTime == 0) {
       disconnectTime = millis();
-      Serial.println("[WIFI] Disconnected — TEMP diagnostic"); // TEMP
     }
 
     if (millis() - lastRetry > 60000) {
@@ -1444,12 +1359,8 @@ void checkWiFiHealth() {
 
   } else {
     if (disconnectTime != 0) {
-      Serial.printf("[WIFI] Reconnected after %lus — TEMP diagnostic\n",
-                     (millis() - disconnectTime) / 1000); // TEMP
       if (millis() - lastSuccessfulSync > 60000) {
-        Serial.println("[NTP] Starting sync (reconnect-triggered)..."); // TEMP
         syncLocationAndTime();
-        Serial.println("[NTP] Sync done (reconnect-triggered)"); // TEMP
         lastSuccessfulSync = millis();
       }
       disconnectTime = 0;
@@ -1464,9 +1375,7 @@ void checkDaylightSavings() {
 
   if (ti.tm_hour == 2 && ti.tm_min == 1) {
     if (!syncedThisMinute && WiFi.status() == WL_CONNECTED) {
-      Serial.println("[NTP] Starting sync (DST-triggered)..."); // TEMP
       if (syncLocationAndTime()) lastWeatherTime = 0;
-      Serial.println("[NTP] Sync done (DST-triggered)"); // TEMP
       syncedThisMinute = true;
     }
   } else {
@@ -1595,33 +1504,22 @@ void launchSetupPortal() {
 
 #include "webpage.h" // PAGE_HTML — the dashboard's HTML/CSS/JS, kept out of this file for readability
 
-// Counts a web request and remembers who made it (see rtcWebRequests).
-void noteWebRequest() {
-  rtcWebRequests++;
-  rtcLastClientIp = (uint32_t)server.client().remoteIP();
-}
-
 void handleRoot() {
-  setStage("web-page");
-  noteWebRequest();
   server.send_P(200, "text/html", PAGE_HTML);
 }
 
 // Raw JSON — this is the reusable part. Any future app, script, or cloud
 // integration can just read this endpoint.
 void handleData() {
-  setStage("web-data");
-  noteWebRequest();
-  char json[576];
+  char json[384];
   snprintf(json, sizeof(json),
     "{\"co2\":%u,\"pm1\":%.1f,\"pm25\":%.1f,\"pm4\":%.1f,\"pm10\":%.1f,"
     "\"voc\":%.0f,\"temp\":%.1f,\"hum\":%.1f,\"lux\":%.1f,\"city\":\"%s\","
-    "\"uptime\":\"%s\",\"resetReason\":\"%s\",\"resetStage\":\"%s\",\"lastRun\":\"%s\"}",
+    "\"uptime\":\"%s\",\"resetReason\":\"%s\"}",
     sensors.co2, sensors.pm1, sensors.pm25, sensors.pm4, sensors.pm10, sensors.voc,
     sensors.localTemp, sensors.humidity, sensors.lux,
     currentCity.substring(0, currentCity.indexOf(',')).c_str(),
-    formatUptime().c_str(), lastResetReason.c_str(), lastResetStage.c_str(),
-    lastRunSummary.c_str());
+    formatUptime().c_str(), lastResetReason.c_str());
   server.send(200, "application/json", json);
 }
 
@@ -1630,9 +1528,6 @@ void handleData() {
 // oldest valid point (when full) is exactly at historyHead. Sent in
 // chronological order so the browser can plot it directly, left to right.
 void handleHistory() {
-  setStage("web-history");
-  noteWebRequest();
-  rtcHistoryHits++;
   // Up to 1440 points * ~130 bytes/point of JSON ~= 180KB. WebServer streams
   // the response so we never hold it all in RAM at once.
   //
@@ -2003,9 +1898,8 @@ void updateLocalSensors() {
     ESP.restart();
   }
 
-  // TEMPORARILY SILENCED — this once-per-second line was flooding Serial
-  // Monitor, burying the diagnostic lines (weather/NTP/location/SCD40) that
-  // actually matter while hunting the watchdog reset. Re-enable once found.
+  // Per-second sensor line, off so it cannot flood the Serial Monitor.
+  // Uncomment when debugging the sensors.
   // Serial.printf("[LUX] %.1f  [CO2] %d ppm  [TEMP] %.1fF  [HUM] %.1f%%  "
   //               "[PM1] %.1f  [PM2.5] %.1f  [PM4] %.1f  [PM10] %.1f  [VOC] %.0f\n",
   //               sensors.lux, sensors.co2, sensors.localTemp, sensors.humidity,
