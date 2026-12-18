@@ -614,11 +614,11 @@ void setup() {
   // Temperature offset: the enclosure runs warmer than the room (display,
   // ESP32, SEN54 all add heat). Calibrated against a reference thermometer
   // with the case closed at full brightness: two readings gave 9.6 and 9.9 °C,
-  // averaged to 9.8 °C, then raised 1.5 °C to 11.3 °C after the display still
-  // read high (Sensirion default is 4 °C). Must be set while the
+  // averaged to 9.8 °C. That read 1.5 °C too cold against the reference,
+  // so it was lowered to 8.3 °C (Sensirion default is 4 °C). Must be set while the
   // sensor is idle. Kept in RAM only and reapplied every boot, so the
   // sensor's limited EEPROM write cycles are never used.
-  scd4x.setTemperatureOffset(11.3);
+  scd4x.setTemperatureOffset(8.3);
   uint16_t scd40Error = scd4x.startPeriodicMeasurement();
   if (scd40Error) Serial.println("[SCD40] Init failed");
   else            Serial.println("[SCD40] Started");
